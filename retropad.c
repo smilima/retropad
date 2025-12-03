@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
+#include <richedit.h>
 #include <shellapi.h>
 #include <strsafe.h>
 #include "resource.h"
@@ -19,11 +20,14 @@ typedef struct AppState {
     HWND hwndMain;
     HWND hwndEdit;
     HWND hwndStatus;
+    HWND hwndLineNumbers;
     HFONT hFont;
+    HFONT hLineNumFont;
     WCHAR currentPath[MAX_PATH_BUFFER];
     BOOL wordWrap;
     BOOL statusVisible;
     BOOL statusBeforeWrap;
+    BOOL lineNumbersVisible;
     BOOL modified;
     TextEncoding encoding;
     FINDREPLACEW find;
@@ -32,6 +36,8 @@ typedef struct AppState {
     UINT findFlags;
     WCHAR findText[128];
     WCHAR replaceText[128];
+    PAGESETUPDLGW pageSetup;
+    BOOL pageSetupInitialized;
 } AppState;
 
 static AppState g_app = {0};
@@ -48,6 +54,8 @@ static void DoFileNew(HWND hwnd);
 static void SetWordWrap(HWND hwnd, BOOL enabled);
 static void ToggleStatusBar(HWND hwnd, BOOL visible);
 static void UpdateStatusBar(HWND hwnd);
+static void UpdateLineNumbers(HWND hwnd);
+static void ToggleLineNumbers(HWND hwnd, BOOL visible);
 static void ShowFindDialog(HWND hwnd);
 static void ShowReplaceDialog(HWND hwnd);
 static BOOL DoFindNext(BOOL reverse);
@@ -55,6 +63,8 @@ static void DoSelectFont(HWND hwnd);
 static void InsertTimeDate(HWND hwnd);
 static void HandleFindReplace(LPFINDREPLACE lpfr);
 static BOOL LoadDocumentFromPath(HWND hwnd, LPCWSTR path);
+static void DoPageSetup(HWND hwnd);
+static void DoPrint(HWND hwnd);
 static INT_PTR CALLBACK GoToDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
 static INT_PTR CALLBACK AboutDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -245,6 +255,20 @@ static void CreateEditControl(HWND hwnd) {
         ApplyFontToEdit(g_app.hwndEdit, g_app.hFont);
     }
     SendMessageW(g_app.hwndEdit, EM_SETLIMITTEXT, 0, 0); // allow large files
+    
+    if (g_app.hwndLineNumbers) {
+        DestroyWindow(g_app.hwndLineNumbers);
+        g_app.hwndLineNumbers = NULL;
+    }
+    if (g_app.lineNumbersVisible && !g_app.wordWrap) {
+        DWORD lnStyle = WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_RIGHT;
+        g_app.hwndLineNumbers = CreateWindowExW(0, L"EDIT", NULL, lnStyle, 0, 0, 0, 0, hwnd, (HMENU)3, g_hInst, NULL);
+        if (g_app.hwndLineNumbers && g_app.hLineNumFont) {
+            SendMessageW(g_app.hwndLineNumbers, WM_SETFONT, (WPARAM)g_app.hLineNumFont, FALSE);
+        }
+        SendMessageW(g_app.hwndLineNumbers, EM_SETBKGNDCOLOR, 0, (LPARAM)GetSysColor(COLOR_BTNFACE));
+    }
+    
     UpdateLayout(hwnd);
 }
 
@@ -275,8 +299,28 @@ static void UpdateLayout(HWND hwnd) {
         MoveWindow(g_app.hwndStatus, 0, rc.bottom - statusHeight, rc.right, statusHeight, TRUE);
     }
 
+    int lineNumWidth = 0;
+    if (g_app.hwndLineNumbers && g_app.lineNumbersVisible && !g_app.wordWrap) {
+        int lines = (int)SendMessageW(g_app.hwndEdit, EM_GETLINECOUNT, 0, 0);
+        int digits = 1;
+        int temp = lines;
+        while (temp >= 10) { temp /= 10; digits++; }
+        if (digits < 3) digits = 3;
+        
+        HDC hdc = GetDC(g_app.hwndLineNumbers);
+        SIZE sz;
+        WCHAR sample[16];
+        for (int i = 0; i < digits; i++) sample[i] = L'9';
+        sample[digits] = L'\0';
+        GetTextExtentPoint32W(hdc, sample, digits, &sz);
+        ReleaseDC(g_app.hwndLineNumbers, hdc);
+        lineNumWidth = sz.cx + 10;
+        
+        MoveWindow(g_app.hwndLineNumbers, 0, 0, lineNumWidth, rc.bottom - statusHeight, TRUE);
+    }
+
     if (g_app.hwndEdit) {
-        MoveWindow(g_app.hwndEdit, 0, 0, rc.right, rc.bottom - statusHeight, TRUE);
+        MoveWindow(g_app.hwndEdit, lineNumWidth, 0, rc.right - lineNumWidth, rc.bottom - statusHeight, TRUE);
     }
 }
 
@@ -308,6 +352,8 @@ static BOOL LoadDocumentFromPath(HWND hwnd, LPCWSTR path) {
     g_app.modified = FALSE;
     UpdateTitle(hwnd);
     UpdateStatusBar(hwnd);
+    UpdateLineNumbers(hwnd);
+    UpdateLayout(hwnd);
     return TRUE;
 }
 
@@ -360,6 +406,8 @@ static void DoFileNew(HWND hwnd) {
     g_app.modified = FALSE;
     UpdateTitle(hwnd);
     UpdateStatusBar(hwnd);
+    UpdateLineNumbers(hwnd);
+    UpdateLayout(hwnd);
 }
 
 static void SetWordWrap(HWND hwnd, BOOL enabled) {
@@ -384,13 +432,60 @@ static void SetWordWrap(HWND hwnd, BOOL enabled) {
         ToggleStatusBar(hwnd, FALSE);
         EnableMenuItem(GetMenu(hwnd), IDM_VIEW_STATUS_BAR, MF_BYCOMMAND | MF_GRAYED);
         EnableMenuItem(GetMenu(hwnd), IDM_EDIT_GOTO, MF_BYCOMMAND | MF_GRAYED);
+        EnableMenuItem(GetMenu(hwnd), IDM_VIEW_LINE_NUMBERS, MF_BYCOMMAND | MF_GRAYED);
     } else {
         ToggleStatusBar(hwnd, g_app.statusBeforeWrap);
         EnableMenuItem(GetMenu(hwnd), IDM_VIEW_STATUS_BAR, MF_BYCOMMAND | MF_ENABLED);
         EnableMenuItem(GetMenu(hwnd), IDM_EDIT_GOTO, MF_BYCOMMAND | MF_ENABLED);
+        EnableMenuItem(GetMenu(hwnd), IDM_VIEW_LINE_NUMBERS, MF_BYCOMMAND | MF_ENABLED);
     }
     UpdateTitle(hwnd);
     UpdateStatusBar(hwnd);
+    UpdateLineNumbers(hwnd);
+}
+
+static void UpdateLineNumbers(HWND hwnd) {
+    if (!g_app.hwndLineNumbers || !g_app.lineNumbersVisible || g_app.wordWrap) return;
+    
+    int lines = (int)SendMessageW(g_app.hwndEdit, EM_GETLINECOUNT, 0, 0);
+    int firstVisible = (int)SendMessageW(g_app.hwndEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    
+    WCHAR *lineText = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (lines * 8 + 1) * sizeof(WCHAR));
+    if (!lineText) return;
+    
+    lineText[0] = L'\0';
+    WCHAR temp[16];
+    for (int i = 1; i <= lines; i++) {
+        StringCchPrintfW(temp, ARRAYSIZE(temp), L"%d\r\n", i);
+        StringCchCatW(lineText, lines * 8 + 1, temp);
+    }
+    
+    SetWindowTextW(g_app.hwndLineNumbers, lineText);
+    SendMessageW(g_app.hwndLineNumbers, EM_LINESCROLL, 0, firstVisible);
+    HeapFree(GetProcessHeap(), 0, lineText);
+}
+
+static void ToggleLineNumbers(HWND hwnd, BOOL visible) {
+    if (g_app.wordWrap) {
+        MessageBoxW(hwnd, L"Line numbers are not available when Word Wrap is on.", APP_TITLE, MB_ICONINFORMATION);
+        return;
+    }
+    
+    WCHAR *text = NULL;
+    int len = 0;
+    if (!GetEditText(g_app.hwndEdit, &text, &len)) {
+        return;
+    }
+    DWORD start = 0, end = 0;
+    SendMessageW(g_app.hwndEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    
+    g_app.lineNumbersVisible = visible;
+    CreateEditControl(hwnd);
+    SetWindowTextW(g_app.hwndEdit, text);
+    SendMessageW(g_app.hwndEdit, EM_SETSEL, start, end);
+    HeapFree(GetProcessHeap(), 0, text);
+    
+    UpdateLineNumbers(hwnd);
 }
 
 static void UpdateStatusBar(HWND hwnd) {
@@ -533,6 +628,139 @@ static void InsertTimeDate(HWND hwnd) {
     SendMessageW(g_app.hwndEdit, EM_REPLACESEL, TRUE, (LPARAM)stamp);
 }
 
+static void DoPageSetup(HWND hwnd) {
+    if (!g_app.pageSetupInitialized) {
+        ZeroMemory(&g_app.pageSetup, sizeof(PAGESETUPDLGW));
+        g_app.pageSetup.lStructSize = sizeof(PAGESETUPDLGW);
+        g_app.pageSetup.hwndOwner = hwnd;
+        g_app.pageSetup.Flags = PSD_MARGINS | PSD_INHUNDREDTHSOFMILLIMETERS;
+        g_app.pageSetup.rtMargin.left = 2000;
+        g_app.pageSetup.rtMargin.top = 2000;
+        g_app.pageSetup.rtMargin.right = 2000;
+        g_app.pageSetup.rtMargin.bottom = 2000;
+        g_app.pageSetupInitialized = TRUE;
+    }
+    
+    g_app.pageSetup.hwndOwner = hwnd;
+    PageSetupDlgW(&g_app.pageSetup);
+}
+
+static void DoPrint(HWND hwnd) {
+    PRINTDLGW pd = {0};
+    pd.lStructSize = sizeof(PRINTDLGW);
+    pd.hwndOwner = hwnd;
+    pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION;
+    
+    if (g_app.pageSetupInitialized && g_app.pageSetup.hDevMode) {
+        pd.hDevMode = g_app.pageSetup.hDevMode;
+    }
+    if (g_app.pageSetupInitialized && g_app.pageSetup.hDevNames) {
+        pd.hDevNames = g_app.pageSetup.hDevNames;
+    }
+    
+    if (!PrintDlgW(&pd)) {
+        return;
+    }
+    
+    WCHAR *text = NULL;
+    int len = 0;
+    if (!GetEditText(g_app.hwndEdit, &text, &len)) {
+        if (pd.hDC) DeleteDC(pd.hDC);
+        return;
+    }
+    
+    DOCINFOW di = {0};
+    di.cbSize = sizeof(DOCINFOW);
+    if (g_app.currentPath[0]) {
+        WCHAR *fileName = wcsrchr(g_app.currentPath, L'\\');
+        di.lpszDocName = fileName ? fileName + 1 : g_app.currentPath;
+    } else {
+        di.lpszDocName = UNTITLED_NAME;
+    }
+    
+    if (StartDocW(pd.hDC, &di) <= 0) {
+        HeapFree(GetProcessHeap(), 0, text);
+        DeleteDC(pd.hDC);
+        return;
+    }
+    
+    int pageWidth = GetDeviceCaps(pd.hDC, HORZRES);
+    int pageHeight = GetDeviceCaps(pd.hDC, VERTRES);
+    int dpiX = GetDeviceCaps(pd.hDC, LOGPIXELSX);
+    int dpiY = GetDeviceCaps(pd.hDC, LOGPIXELSY);
+    
+    int marginLeft = (g_app.pageSetup.rtMargin.left * dpiX) / 2540;
+    int marginTop = (g_app.pageSetup.rtMargin.top * dpiY) / 2540;
+    int marginRight = (g_app.pageSetup.rtMargin.right * dpiX) / 2540;
+    int marginBottom = (g_app.pageSetup.rtMargin.bottom * dpiY) / 2540;
+    
+    int printWidth = pageWidth - marginLeft - marginRight;
+    int printHeight = pageHeight - marginTop - marginBottom;
+    
+    HFONT hPrintFont = NULL;
+    if (g_app.hFont) {
+        LOGFONTW lf;
+        GetObjectW(g_app.hFont, sizeof(LOGFONTW), &lf);
+        lf.lfHeight = -MulDiv(10, dpiY, 72);
+        hPrintFont = CreateFontIndirectW(&lf);
+    }
+    if (!hPrintFont) {
+        hPrintFont = (HFONT)GetStockObject(SYSTEM_FONT);
+    }
+    
+    HFONT hOldFont = (HFONT)SelectObject(pd.hDC, hPrintFont);
+    
+    TEXTMETRICW tm;
+    GetTextMetricsW(pd.hDC, &tm);
+    int lineHeight = tm.tmHeight + tm.tmExternalLeading;
+    int linesPerPage = printHeight / lineHeight;
+    
+    WCHAR *lineStart = text;
+    int currentLine = 0;
+    BOOL inPage = FALSE;
+    
+    while (*lineStart) {
+        if (currentLine % linesPerPage == 0) {
+            if (inPage) {
+                EndPage(pd.hDC);
+            }
+            StartPage(pd.hDC);
+            inPage = TRUE;
+        }
+        
+        WCHAR *lineEnd = lineStart;
+        while (*lineEnd && *lineEnd != L'\r' && *lineEnd != L'\n') {
+            lineEnd++;
+        }
+        
+        int lineLen = (int)(lineEnd - lineStart);
+        if (lineLen > 0) {
+            int yPos = marginTop + (currentLine % linesPerPage) * lineHeight;
+            TextOutW(pd.hDC, marginLeft, yPos, lineStart, lineLen);
+        }
+        
+        currentLine++;
+        
+        if (*lineEnd == L'\r') lineEnd++;
+        if (*lineEnd == L'\n') lineEnd++;
+        lineStart = lineEnd;
+    }
+    
+    if (inPage) {
+        EndPage(pd.hDC);
+    }
+    
+    EndDoc(pd.hDC);
+    
+    SelectObject(pd.hDC, hOldFont);
+    if (hPrintFont != (HFONT)GetStockObject(SYSTEM_FONT)) {
+        DeleteObject(hPrintFont);
+    }
+    
+    HeapFree(GetProcessHeap(), 0, text);
+    DeleteDC(pd.hDC);
+}
+
 static void HandleFindReplace(LPFINDREPLACE lpfr) {
     if (lpfr->Flags & FR_DIALOGTERM) {
         g_app.hFindDlg = NULL;
@@ -589,15 +817,19 @@ static void UpdateMenuStates(HWND hwnd) {
 
     UINT wrapState = g_app.wordWrap ? MF_CHECKED : MF_UNCHECKED;
     UINT statusState = g_app.statusVisible ? MF_CHECKED : MF_UNCHECKED;
+    UINT lineNumState = g_app.lineNumbersVisible ? MF_CHECKED : MF_UNCHECKED;
     CheckMenuItem(menu, IDM_FORMAT_WORD_WRAP, MF_BYCOMMAND | wrapState);
     CheckMenuItem(menu, IDM_VIEW_STATUS_BAR, MF_BYCOMMAND | statusState);
+    CheckMenuItem(menu, IDM_VIEW_LINE_NUMBERS, MF_BYCOMMAND | lineNumState);
 
     BOOL canGoTo = !g_app.wordWrap;
     EnableMenuItem(menu, IDM_EDIT_GOTO, MF_BYCOMMAND | (canGoTo ? MF_ENABLED : MF_GRAYED));
     if (g_app.wordWrap) {
         EnableMenuItem(menu, IDM_VIEW_STATUS_BAR, MF_BYCOMMAND | MF_GRAYED);
+        EnableMenuItem(menu, IDM_VIEW_LINE_NUMBERS, MF_BYCOMMAND | MF_GRAYED);
     } else {
         EnableMenuItem(menu, IDM_VIEW_STATUS_BAR, MF_BYCOMMAND | MF_ENABLED);
+        EnableMenuItem(menu, IDM_VIEW_LINE_NUMBERS, MF_BYCOMMAND | MF_ENABLED);
     }
 
     BOOL modified = (SendMessageW(g_app.hwndEdit, EM_GETMODIFY, 0, 0) != 0);
@@ -619,8 +851,10 @@ static void HandleCommand(HWND hwnd, WPARAM wParam, LPARAM lParam) {
         DoFileSave(hwnd, TRUE);
         break;
     case IDM_FILE_PAGE_SETUP:
+        DoPageSetup(hwnd);
+        break;
     case IDM_FILE_PRINT:
-        MessageBoxW(hwnd, L"Printing is not implemented in retropad.", APP_TITLE, MB_ICONINFORMATION);
+        DoPrint(hwnd);
         break;
     case IDM_FILE_EXIT:
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -673,6 +907,9 @@ static void HandleCommand(HWND hwnd, WPARAM wParam, LPARAM lParam) {
 
     case IDM_VIEW_STATUS_BAR:
         ToggleStatusBar(hwnd, !g_app.statusVisible);
+        break;
+    case IDM_VIEW_LINE_NUMBERS:
+        ToggleLineNumbers(hwnd, !g_app.lineNumbersVisible);
         break;
 
     case IDM_HELP_VIEW_HELP:
@@ -738,9 +975,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_app.modified = (SendMessageW(g_app.hwndEdit, EM_GETMODIFY, 0, 0) != 0);
             UpdateTitle(hwnd);
             UpdateStatusBar(hwnd);
+            UpdateLineNumbers(hwnd);
+            UpdateLayout(hwnd);
             return 0;
         } else if (HIWORD(wParam) == EN_UPDATE && (HWND)lParam == g_app.hwndEdit) {
             UpdateStatusBar(hwnd);
+            return 0;
+        } else if (HIWORD(wParam) == EN_VSCROLL && (HWND)lParam == g_app.hwndEdit) {
+            if (g_app.hwndLineNumbers) {
+                int firstVisible = (int)SendMessageW(g_app.hwndEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+                SendMessageW(g_app.hwndLineNumbers, EM_LINESCROLL, 0, firstVisible - (int)SendMessageW(g_app.hwndLineNumbers, EM_GETFIRSTVISIBLELINE, 0, 0));
+            }
             return 0;
         }
         HandleCommand(hwnd, wParam, lParam);
@@ -754,6 +999,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_DESTROY:
+        if (g_app.pageSetup.hDevMode) {
+            GlobalFree(g_app.pageSetup.hDevMode);
+        }
+        if (g_app.pageSetup.hDevNames) {
+            GlobalFree(g_app.pageSetup.hDevNames);
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -769,8 +1020,17 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     g_app.wordWrap = FALSE;
     g_app.statusVisible = TRUE;
     g_app.statusBeforeWrap = TRUE;
+    g_app.lineNumbersVisible = FALSE;
+    g_app.pageSetupInitialized = FALSE;
     g_app.encoding = ENC_UTF8;
     g_app.findFlags = FR_DOWN;
+    
+    LOGFONTW lf = {0};
+    lf.lfHeight = -13;
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    StringCchCopyW(lf.lfFaceName, LF_FACESIZE, L"Consolas");
+    g_app.hLineNumFont = CreateFontIndirectW(&lf);
 
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);

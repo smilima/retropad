@@ -42,6 +42,7 @@ BEGIN
     POPUP "&View"
     BEGIN
         MENUITEM "&Status Bar",             IDM_VIEW_STATUS_BAR, CHECKED
+        MENUITEM "&Line Numbers",           IDM_VIEW_LINE_NUMBERS
     END
     POPUP "&Help"
     BEGIN

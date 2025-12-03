@@ -30,6 +30,7 @@
 #define IDM_FORMAT_FONT         40031
 
 #define IDM_VIEW_STATUS_BAR     40040
+#define IDM_VIEW_LINE_NUMBERS   40041
 
 #define IDM_HELP_VIEW_HELP      40050
 #define IDM_HELP_ABOUT          40051
